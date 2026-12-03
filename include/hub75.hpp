@@ -82,6 +82,7 @@ enum class Hub75PanelChip
     RUL6024,
     ICND2153,
     FM6363,
+    ICND1065
 };
 
 enum class Hub75Rotation
@@ -662,7 +663,7 @@ private:
         alignas(4) uint16_t rgb_buffer_[TOTAL_PIXELS * 3];
         alignas(4) uint8_t frame_buffer1_[PWM_FRAME_BYTES];
         alignas(4) uint8_t frame_buffer2_[PWM_FRAME_BYTES];
-        alignas(4) uint16_t row_address_buffer_[Cfg.panel.panel_chip == Hub75PanelChip::FM6363 ? SCAN_DEPTH + 1 : 1u];
+        alignas(4) uint16_t row_address_buffer_[(Cfg.panel.panel_chip == Hub75PanelChip::FM6363 || Cfg.panel.panel_chip == Hub75PanelChip::ICND1065) ? SCAN_DEPTH + 1 : 1u];
     };
 
     Hub75Storage<Cfg.panel.panel_class, Cfg> storage_;

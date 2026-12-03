@@ -14,11 +14,13 @@
 #include "hub75.pio.h"
 #include "icnd2153.pio.h"
 #include "fm6363.pio.h"
+#include "icnd1065.pio.h"
 
 #include "icnd2153.h"
 #include "fm6363.h"
 #include "rul6024.h"
 #include "fm6126a.h"
+#include "icnd1065.h"
 
 #include "cie.hpp"
 
@@ -64,6 +66,13 @@ void Hub75Driver<Cfg>::create()
     else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
     {
         fm6363_initialize(Cfg);
+
+        build_row_address_buffer();
+        row_address_ptr_ = storage_.row_address_buffer_;
+    }
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+    {
+        icnd1065_initialize(Cfg);
 
         build_row_address_buffer();
         row_address_ptr_ = storage_.row_address_buffer_;
@@ -151,6 +160,15 @@ void Hub75Driver<Cfg>::start()
 
             fm6363_dclk_start(pio_config_.dclk_pio, pio_config_.sm_dclk, Cfg.pins.clk_pin);
             fm6363_row_start(pio_config_.row_pio, pio_config_.sm_row, SCAN_DEPTH);
+        }
+        else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        {
+            pio_sm_set_clkdiv(pio_config_.dclk_pio, pio_config_.sm_dclk, sm_clockdiv);
+
+            dma_channel_set_read_addr(row_chan_, storage_.row_address_buffer_, true);
+
+            icnd1065_dclk_start(pio_config_.dclk_pio, pio_config_.sm_dclk, Cfg.pins.clk_pin);
+            icnd1065_row_start(pio_config_.row_pio, pio_config_.sm_row);
         }
     }
     else if constexpr (Cfg.panel.panel_class == PanelClass::HUB75)
@@ -290,7 +308,7 @@ void Hub75Driver<Cfg>::build_row_address_buffer()
 
     buf[idx++] = SCAN_DEPTH - 1; // header -> x (rows - 1), any row count
 
-    constexpr uint32_t gclk = FM6363_GCLK_RISES - 1; // 11 bits max (2047)
+    constexpr uint32_t gclk = Cfg.panel.panel_chip == Hub75PanelChip::FM6363 ? FM6363_GCLK_RISES - 1 /* 11 bits max (2047) */ : ICND1065_GCLK_RISES - 1;
     for (uint32_t row = 0; row < SCAN_DEPTH; ++row)
         buf[idx++] = static_cast<uint16_t>((gclk << 5) | (row & 0x1F));
 }
@@ -620,8 +638,10 @@ const pio_program_t *Hub75Driver<Cfg>::stream_program_()
         return &hub75_bitplane_stream_program;
     else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153)
         return &icnd2153_pixel_stream_program;
-    else
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
         return &fm6363_pixel_stream_program;
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        return &icnd1065_pixel_stream_program;
 }
 
 // PIO program that drives row addressing (and GCLK for PWM panels).
@@ -637,8 +657,10 @@ const pio_program_t *Hub75Driver<Cfg>::row_program_()
     }
     else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153)
         return &icnd2153_row_program;
-    else
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
         return &fm6363_row_program;
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        return &icnd1065_row_program;
 }
 
 // Stops, removes and unclaims every PIO state machine/program this instance holds, in reverse
@@ -662,6 +684,8 @@ void Hub75Driver<Cfg>::release_pio_resources_()
 
     if constexpr (Cfg.panel.panel_class == PanelClass::PWM && Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
         release(&fm6363_dclk_program, pio_config_.dclk_pio, pio_config_.sm_dclk, pio_config_.dclk_prog_offs);
+    else if constexpr (Cfg.panel.panel_class == PanelClass::PWM && Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        release(&icnd1065_dclk_program, pio_config_.dclk_pio, pio_config_.sm_dclk, pio_config_.dclk_prog_offs);
 
     release(row_program_(), pio_config_.row_pio, pio_config_.sm_row, pio_config_.row_prog_offs);
     release(stream_program_(), pio_config_.data_pio, pio_config_.sm_data, pio_config_.data_prog_offs);
@@ -791,6 +815,19 @@ void Hub75Driver<Cfg>::configure_pio()
                     pio_config_.dclk_pio = nullptr;
             }
         }
+        else if constexpr (is_pwm && Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        {
+            // The DCLK generator uses no PIO IRQ flags, so it is not tied to the row/stream block.
+            if (ok)
+            {
+                ok = pio_claim_free_sm_and_add_program_for_gpio_range(
+                    &icnd1065_dclk_program,
+                    &pio_config_.dclk_pio, &pio_config_.sm_dclk, &pio_config_.dclk_prog_offs,
+                    Cfg.pins.clk_pin, 1, true);
+                if (!ok)
+                    pio_config_.dclk_pio = nullptr;
+            }
+        }
 
         if (ok)
         {
@@ -812,6 +849,10 @@ void Hub75Driver<Cfg>::configure_pio()
         else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153)
         {
             panic("Failed to find a PIO block with room for icnd2153_pixel_stream_program + icnd2153_row_program (checked all %d blocks)\n", (int)NUM_PIOS);
+        }
+        else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        {
+            panic("Failed to find a PIO block with room for icnd1065_pixel_stream_program + icnd1065_row_program + icnd1065_dclk_program (checked all %d blocks)\n", (int)NUM_PIOS);
         }
         else
         {
@@ -860,6 +901,12 @@ void Hub75Driver<Cfg>::configure_pio()
         fm6363_dclk_program_init(pio_config_.dclk_pio, pio_config_.sm_dclk, pio_config_.dclk_prog_offs, Cfg.pins.clk_pin);
         fm6363_pixel_stream_program_init(pio_config_.data_pio, pio_config_.sm_data, pio_config_.data_prog_offs, Cfg.pins.data_base_pin, Cfg.pins.clk_pin, Cfg.pins.strobe_pin);
         fm6363_row_program_init(pio_config_.row_pio, pio_config_.sm_row, pio_config_.row_prog_offs, Cfg.pins.rowsel_base_pin, Cfg.pins.rowsel_n_pins, Cfg.pins.oen_pin);
+    }
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+    {
+        icnd1065_dclk_program_init(pio_config_.dclk_pio, pio_config_.sm_dclk, pio_config_.dclk_prog_offs, Cfg.pins.clk_pin);
+        icnd1065_row_program_init(pio_config_.row_pio, pio_config_.sm_row, pio_config_.row_prog_offs, Cfg.pins.rowsel_base_pin, Cfg.pins.rowsel_n_pins, Cfg.pins.oen_pin);
+        icnd1065_pixel_stream_program_init(pio_config_.data_pio, pio_config_.sm_data, pio_config_.data_prog_offs, Cfg.pins.data_base_pin, Cfg.pins.clk_pin);
     }
 }
 
@@ -926,7 +973,7 @@ void Hub75Driver<Cfg>::setup_dma_transfers()
     }
     else
     {
-        if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
+        if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363 || Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
         {
             static_assert(sizeof(storage_.row_address_buffer_[0]) == 2, "row words are 16 bit");
 
@@ -947,7 +994,7 @@ void Hub75Driver<Cfg>::setup_dma_transfers()
                        1);
         }
 
-        // icnd2153_pixel_stream or fm6363_pixel_stream receives pixel data fed by DMA
+        // icnd2153_pixel_stream, icnd1065_pixel_stream or fm6363_pixel_stream receives pixel data fed by DMA
         pixel_chan_ = dma_claim_unused_channel(true);
 
         // The pixel_chan iterates over all transactions in one big swoop.
@@ -963,10 +1010,10 @@ void Hub75Driver<Cfg>::setup_dma_transfers()
 
         uint32_t sys_clk_hz = clock_get_hz(clk_sys);
 
-        // icnd2153 or fm6363 row can run between 20 MHz and 35 MHz
+        // ICND2153, ICND1065 or FM6363 row can run between 20 MHz and 35 MHz
         float sm_clockdiv = pwm_clkdiv_(sys_clk_hz);
         pio_sm_set_clkdiv(pio_config_.row_pio, pio_config_.sm_row, sm_clockdiv);
-        if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153)
+        if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153 || Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
         {
             pio_sm_set_clkdiv(pio_config_.data_pio, pio_config_.sm_data, sm_clockdiv);
         }
@@ -1273,8 +1320,10 @@ static inline void pwm_expand_(const uint16_t *v, uint8_t *dst)
     constexpr uint32_t DEPTH = Cfg.color.bitplanes; // 12 or 16
     if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
         pwm_expand_channels_<FM6363_LANE_OF, DEPTH>(v, dst);
-    else
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153)
         pwm_expand_channels_<ICND2153_LANE_OF, DEPTH>(v, dst);
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        pwm_expand_channels_<ICND1065_LANE_OF, DEPTH>(v, dst);
 }
 
 template <Hub75Config Cfg>
