@@ -20,8 +20,12 @@
 ;   TX FIFO nonempty -> consume frame-start token and synchronise with the pixel-stream state machine.
 ; ==============================================================================
 
+
+.define PUBLIC ADDR_DELAY_A 15    ; extra cycles after the address change (0..15)
+.define PUBLIC ADDR_DELAY_B 15    ; second delay stage (0..15)
+
 .program icnd1065_row
-.side_set 1 ; Side-set pin drives GCLK.
+.side_set 1                       ; side-set pin = HUB75 OE pin = ROW input, active high
 
 .wrap_target
     ; STATUS is configured as TX FIFO level < 4:
@@ -38,7 +42,7 @@
     ; FRAME-START HANDSHAKE (only between two complete scans)
     ; --------------------------------------------------------------------------
     ; Clearing flag 2 releases the pixel SM from "irq wait 2"; it runs VSYNC next.
-    irq clear 2        side 0b0    ; releases the pixel SM -> VSYNC
+    irq clear 2         side 0b0
 
     ; Wait until the pixel-stream state machine signals IRQ 3.
     ; This handshake must be completed by the other state machine.
@@ -49,29 +53,21 @@
     ; Reload the row counter and apply the panel-specific row-0 sequence.
     ; --------------------------------------------------------------------------
 seed_row:
-    ; OSR contains scan_rows - 1.
+    ; OSR contains number of row pulses - 1.
     out x, 16           side 0b0
 
     ; --------------------------------------------------------------------------
     ; ROW REFRESH LOOP
     ; --------------------------------------------------------------------------
 row_loop:
-    ; --------------------------------------------------------------------------
-    ; ROW ADVANCE
-    ; --------------------------------------------------------------------------
-    out pins, 5         side 0b0   ; next row  
+    out pins, 5         side 0 [ADDR_DELAY_A]   ; address change = slot start
+    out y, 11           side 0 [ADDR_DELAY_B]   ; remaining slot length
+    nop                 side 1 [7]              ; ROW high, 8 PIO cycles = 4 DCLK
 
-    ; ISR contains gclk_pulses_per_burst - 1.
-    ; Reload Y for every row so each row receives the same GCLK pulse count. 
+slot_rest:
+    jmp y--, slot_rest  side 0
 
-    out y, 11          side 0b0
-
-    ; Generate the GCLK burst.
-gclk_loop:
-    nop                  side 0b1 ; GCLK high for one PIO cycle.
-    jmp y--, gclk_loop   side 0b0 ; GCLK low for one PIO cycle.
-
-    jmp x--, row_loop    side 0b0
+    jmp x--, row_loop   side 0
 .wrap
 
 % c-sdk {
@@ -304,28 +300,28 @@ static inline void icnd1065_dclk_start(PIO pio, uint sm, uint clk_pin) {
     ; ---- Phase 1: latch in the data/command split point for this write ----
     pull block
     out x, 32                ; x = data_length - 1 (CLK pulses to send with LE low)
-    set pins, 0b100 [7]      ; PWCLK/OEN=1 (blanked), LE=0, CLK=0 — idle/rest state
+    set pins, 0b000 [7]      ; ROW(OE)=0, LE=0, CLK=0 - idle/rest state
 
-    ; ---- Phase 2: shift register data in, LE low (not yet part of the command signature) ----
+    ; ---- Phase 2: shift register data in, LE low ----
 data_loop:
     pull block
     out pins, 6              ; drive this cycle's 6 data lanes (1 bit/lane, all chips identical)
-    set pins, 0b101 [7]      ; PWCLK/OEN=1 LE=0 CLK=1  (chip samples data on this rising edge)
-    set pins, 0b100 [7]      ; PWCLK/OEN=1 LE=0 CLK=0
+    set pins, 0b001 [7]      ; ROW=0 LE=0 CLK=1  (chip samples on this rising edge)
+    set pins, 0b000 [7]      ; ROW=0 LE=0 CLK=0
     jmp x-- data_loop
 
-    ; ---- Phase 3: shift the final cmd_signature bits in with LE held high ----
+    ; ---- Phase 3: shift the final cmd_signature bits in with LE high ----
     pull block
-    out x, 32                ; x = cmd_signature - 1   e.g. 4->3 for WR_CFG1, 14->13 for PRE_ACT
-    set pins, 0b110 [7]      ; LE up first, CLK still low (LE setup)
+    out x, 32                ; x = cmd_signature - 1
+    set pins, 0b010 [7]      ; LE up first, CLK still low (LE setup)
 le_data_loop:
-    pull block               ; still real shift-register data — LE doesn't gate data, only marks the command
+    pull block
     out pins, 6
-    set pins, 0b111 [7]      ; PWCLK/OEN=1 LE=1 CLK=1  (data sampled on this rising edge)
-    set pins, 0b110 [7]      ; PWCLK/OEN=1 LE=1 CLK=0
+    set pins, 0b011 [7]      ; ROW=0 LE=1 CLK=1
+    set pins, 0b010 [7]      ; ROW=0 LE=1 CLK=0
     jmp x-- le_data_loop
 
-    set pins, 0b100 [7]      ; PWCLK/OEN=1 LE=0 CLK=0 (set LE low again)
+    set pins, 0b000 [7]      ; LE low again, ends the command
 .wrap
 
 % c-sdk {
@@ -407,9 +403,12 @@ le_data_loop:
     // followed by the `cmd_signature` LE-high pulses -> display_width =
     // cmd_signature + 1. The dummy data is all zero since the DATA pins are
     // don't-care for these commands.
+    
+    #define ICND1065_CMD_PAD 8   // LE-low clocks in front of every command (as on the ESP32)
+
     static inline void icnd1065_write_control_command(PIO pio, uint sm, uint32_t cmd_signature)
     {
-        static const uint32_t dummy[15] = {0}; // sized for the longest command (PRE_ACT, 14 -> display_width 15)
-        icnd1065_write_register(pio, sm, /*display_width=*/cmd_signature + 1, cmd_signature, dummy);
+        static const uint32_t dummy[ICND1065_CMD_PAD + 14] = {0}; // longest command: 14
+        icnd1065_write_register(pio, sm, cmd_signature + ICND1065_CMD_PAD, cmd_signature, dummy);
     }
 %}

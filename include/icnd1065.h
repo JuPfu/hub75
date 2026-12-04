@@ -6,56 +6,68 @@
 // =============================================================================
 // icnd1065.h
 //
-// Command / configuration-register definitions for the ICND1065 HUB75 driver
-// IC family, taken from the "Control Command" and "ICND1065 Register Map"
-// tables in icnd1065_control_command.png.
-//
-// Mirrors the role of rul6024.h: every command below is identified purely by
-// the *number of DCLK rising edges seen while LE (LAT) is held high* — see
-// icnd1065_write_register() / icnd1065_write_control_command() in
-// icnd1065.pio, and icnd1065_setup() in icnd1065.cpp for how they're used.
+// Command and register definitions for the ICND1065, taken from the ESP32
+// driver that runs on real hardware (leddrivers.h / leddrivers.cpp of
+// nimakolahi/hub75-icn1065). A command is identified by the number of DCLK
+// rising edges seen while LE is high.
 // =============================================================================
 
-// ---- Control commands (LE-high pulse count == command signature) ----------
-// Source: "Control Command" table, icnd1065_control_command.png.
-static constexpr uint32_t ICND1065_CMD_DATA_LATCH = 1; // transfer serial data to buffers (no payload)
-static constexpr uint32_t ICND1065_CMD_WR_DBG = 2;     // write debug register       (REG5, HAS payload)
-static constexpr uint32_t ICND1065_CMD_VSYNC = 3;      // vertical synchronal signal (no payload)
-static constexpr uint32_t ICND1065_CMD_WR_CFG1 = 4;    // write configuration register 1 (REG1, HAS payload)
-static constexpr uint32_t ICND1065_CMD_RD_CFG1 = 5;    // read configuration register 1  (not used here)
-static constexpr uint32_t ICND1065_CMD_WR_CFG2 = 6;    // write configuration register 2 (REG2, HAS payload)
-static constexpr uint32_t ICND1065_CMD_RD_CFG2 = 7;    // read configuration register 2  (not used here)
-static constexpr uint32_t ICND1065_CMD_WR_CFG3 = 8;    // write configuration register 3 (REG3, HAS payload)
-static constexpr uint32_t ICND1065_CMD_RD_CFG3 = 9;    // read configuration register 3  (not used here)
-static constexpr uint32_t ICND1065_CMD_WR_CFG4 = 10;   // write configuration register 4 (REG4, HAS payload)
-static constexpr uint32_t ICND1065_CMD_RD_CFG4 = 11;   // read configuration register 4  (not used here)
-static constexpr uint32_t ICND1065_CMD_EN_OP = 12;     // enable all output channels  (no payload)
-static constexpr uint32_t ICND1065_CMD_DIS_OP = 13;    // disable all output channels (no payload)
-static constexpr uint32_t ICND1065_CMD_PRE_ACT = 14;   // pre-active command          (no payload)
+// ---- Commands (LE-high pulse count) -----------------------------------------
+static constexpr uint32_t ICND1065_CMD_DATA_LATCH = 1;  // end of every pixel transaction
+static constexpr uint32_t ICND1065_CMD_VSYNC = 3;       // resets the chip's row counter
+static constexpr uint32_t ICND1065_CMD_REG_LATCH = 5;   // commits one register word
+static constexpr uint32_t ICND1065_CMD_PRE_ACT1 = 11;
+static constexpr uint32_t ICND1065_CMD_PRE_ACT2 = 14;
 
-// ---- Configuration register values -----------------------------------------
-static constexpr uint16_t ICND1065_CFG1_VALUE = 0x1F70;
-static constexpr uint16_t ICND1065_CFG2_VALUE = 0xFF9C; // used if ICND1065_CFG2_PER_COLOUR is false; bits 9..1 (gain) are overwritten from panel_gain
-static constexpr uint16_t ICND1065_CFG3_VALUE = 0x40F7;
-static constexpr uint16_t ICND1065_CFG4_VALUE = 0x0040;
-static constexpr uint16_t ICND1065_CFG5_VALUE = 0x0008;
+// Every register write is framed by four fixed words (unlock, unlock, register, lock, lock).
+static constexpr uint16_t ICND1065_WRAPPER[4] = {0x00AA, 0x01AA, 0x0055, 0x0155};
 
-// ---- REG2 per LED colour --------------------------------------------------
-// From the register-map examples: only b14..b10 (ghost-eliminate level) differs per colour.
-// Bits 9..1 (I_DIV4N + IGAIN, the current gain) of the CFG2 values below are OVERWRITTEN in
-// icnd1065_setup() with the value derived from Hub75PanelConfig::panel_gain (icnd1065.cpp),
-// exactly as fm6363_setup() does for the FM6363 (same CFG2 gain bits).
-static constexpr uint16_t ICND1065_CFG2_BY_COLOUR[3] = {0x7F9C /*R*/, 0x679C /*G*/, 0x5F9C /*B*/};
+// ---- Register map: high byte = register address, low byte = value -----------
+static constexpr uint32_t ICND1065_REG_CNT = 38;
+static constexpr uint32_t ICND1065_REG_FIRST = 2; // entries 0 and 1 are the unlock words above
+static constexpr uint8_t ICND1065_REG_SCAN = 0x02; // low byte: scan depth - 1 (set at runtime)
+static constexpr uint8_t ICND1065_REG_GAIN = 0x1C; // low 5 bits: gain 0..31 over base 0x60 (set at runtime)
 
-static constexpr uint16_t ICND1065_CFG2_EXTRA = 0x8000;
+// Table of a 64x32 1/8-scan ICND1065L panel (ESP32 driver, hardware-tested there).
+// The scan register and the gain register are overwritten in icnd1065_setup().
+static constexpr uint16_t ICND1065_REG_VALUE[ICND1065_REG_CNT] = {
+    0x00aa, 0x01aa, 0x022a, 0x0335, 0x0412, 0x0500, 0x0601, 0x0720,
+    0x0c18, 0x0d01, 0x0e86, 0x0f01, 0x1040, 0x1127, 0x1200, 0x1300,
+    0x1400, 0x1500, 0x1600, 0x1800, 0x1906, 0x1c7f, 0x1dca, 0x1e73,
+    0x1f00, 0x2000, 0x2100, 0x2200, 0x2300, 0x2400, 0x2500, 0x2600,
+    0x2700, 0x7000, 0x7100, 0x7200, 0x7300, 0x74a0};
+static_assert(ICND1065_REG_CNT == 38, "register table size");
 
-static constexpr bool ICND1065_CFG2_PER_COLOUR = true;
+// ---- Current gain ------------------------------------------------------------
+// panel_gain 0..100 % maps linearly onto gain 0..ICND1065_GAIN_MAX.
+// 27 is the top of the 18..27 range used by most panel profiles of board707/DMD_STM32 (the ESP32
+// driver itself uses 31 = maximum). Raising it raises the LED current continuously: check the
+// supply and the thermal rating of the module before going above 27.
+static constexpr int32_t ICND1065_GAIN_MAX = 27;
+static constexpr int8_t ICND1065_GAIN_TRIM[3] = {0, 0, 0}; // white balance: R, G, B gain offset
 
+constexpr uint16_t icnd1065_gain_reg(uint32_t percent, int32_t trim)
+{
+    if (percent > 100u)
+        percent = 100u;
+    int32_t g = static_cast<int32_t>((percent * static_cast<uint32_t>(ICND1065_GAIN_MAX) + 50u) / 100u) + trim;
+    if (g < 0)
+        g = 0;
+    if (g > 31)
+        g = 31;
+    return static_cast<uint16_t>((static_cast<uint16_t>(ICND1065_REG_GAIN) << 8) | 0x60u | static_cast<uint32_t>(g));
+}
+static_assert(icnd1065_gain_reg(0, 0) == 0x1c60, "0 %: gain 0");
+static_assert(icnd1065_gain_reg(100, 0) == 0x1c7b, "100 %: gain 27");
+static_assert(icnd1065_gain_reg(100, 10) == 0x1c7f, "trim is clamped to gain 31");
+
+// ---- Lanes, clocks -----------------------------------------------------------
 static constexpr uint8_t ICND1065_LANE_OF[6] = {0, 1, 2, 3, 4, 5};
 
-static constexpr uint32_t ICND1065_GCLK_RISES = 128;
+static constexpr uint32_t ICND1065_GCLK_RISES = 128; // still used by the row program (to be replaced)
+static constexpr uint32_t ICND1065_ROW_SLOT_CYCLES = 256;
 
-inline constexpr uint32_t ICND1065_DCLK_HZ = 5'000'000; // datasheet: <= 25 MHz, >= 40 ns per phase
+inline constexpr uint32_t ICND1065_DCLK_HZ = 5'000'000; // ESP32 reference: 5 MHz; datasheet max 25 MHz
 
 constexpr bool icnd1065_lane_map_valid()
 {
@@ -82,16 +94,6 @@ constexpr uint32_t icnd1065_lane_colour(uint32_t lane)
 // Software white balance, Q8 (256 = 1.0). Lower the colours that look too strong.
 static constexpr uint16_t ICND1065_WHITE_BALANCE_Q8[3] = {256, 256, 256};
 
-// -----------------------------------------------------------------------------
-// icnd1065_initialize()
-//
-// Claims a free PIO state machine covering the GPIO range used by this
-// ICND1065 chain (data pins + CLK/LE/OEN), runs the configuration sequence,
-// then releases the state machine and PIO program again so ICND1065 scanning
-// (icnd1065_row / icnd1065_pixel_stream) can use that PIO block afterwards.
-//
-// Not reentrant: internally caches Cfg in a single file-scope static, so
-// only one ICND1065 chain can be initialized "in flight" at a time.
-// Safe to call once per chain, sequentially, at start-up.
-// -----------------------------------------------------------------------------
-void icnd1065_initialize(Hub75Config Cfg);
+// Runs the one-time register sequence, then releases PIO program and state machine again.
+// scan_depth: number of row addresses (Hub75Driver::SCAN_DEPTH).
+void icnd1065_initialize(Hub75Config Cfg, uint32_t scan_depth);

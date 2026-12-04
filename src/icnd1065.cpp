@@ -1,37 +1,14 @@
 // =============================================================================
 // icnd1065.cpp
 //
-// One-time configuration sequence for a chain of ICND1065 HUB75 driver ICs.
-// This runs BEFORE normal HUB75 scanning starts: it borrows the PIO/GPIO
-// resources long enough to run PRE_ACT / EN_OP / VSYNC and shift the
-// WR_CFG1..WR_CFG4 / WR_DBG register values into every daisy-chained chip,
-// then hands the PIO block back so icnd1065_row / icnd1065_bitplane_stream
-// can drive the panel normally.
+// One-time register sequence for a chain of ICND1065 driver ICs, following the
+// ESP32 driver that runs on real hardware. Per register:
 //
-// Directly modelled on rul6024.cpp — see icnd1065.pio's icnd1065_write_register
-// program for the shared wire protocol (identical to rul6024_write_register:
-// a command is decoded purely by its trailing LE-high pulse count), and
-// icnd1065.h for the command-signature / register-value constants.
+//   VSYNC (3) | PRE_ACT1 (11) | PRE_ACT2 (14)
+//   | 0x00AA | 0x01AA | register word | 0x0055 | 0x0155      (5 LE pulses each)
 //
-// Sequence, per icnd1065_control_command.png:
-//   1. PRE_ACT   (14 LE-high pulses, no payload)
-//   2. EN_OP     (12 LE-high pulses, no payload)
-//   3. VSYNC     ( 3 LE-high pulses, no payload)
-//   4. WR_CFG1 .. WR_CFG4, WR_DBG — each carries `display_width` bits of
-//      register data (the same 16-bit value repeated once per daisy-chained
-//      chip), with the register's own trailing LE-high pulse count as the
-//      command signature (4, 6, 8, 10, 2 respectively).
-//   5. DATA_LATCH (1 LE-high pulse, no payload) — commits the shifted values.
-//
-// Sequence and per-register PRE_ACT framing confirmed against a real-world
-// reference implementation for the same chip family: icn2053_start() in
-// https://bitbucket.org/nadyrshin_ryu/icn2053_esp32_demo/src/master/main/icn2053/icn2053.c
-// (bit-banged, ESP32). Its icn2053_SendDataToAllDrivers()/icn2053_SendData()
-// send the identical 16-bit value to every chained chip and only raise LE
-// for the trailing `latches` bits of the LAST chip's shift — which, since
-// every chip's data is identical, is the same waveform as raising LE for
-// the trailing `cmd_signature` bits of the whole `display_width`-bit image,
-// i.e. exactly what icnd1065_write_register() below already does.
+// Every block is `display_width` bits wide (the 16-bit word repeated per chip).
+// Runs BEFORE scanning starts; it borrows PIO and GPIOs and hands them back.
 // =============================================================================
 
 #include <cstdint>
@@ -47,63 +24,34 @@
 
 #include "icnd1065.h"
 
-// Cached panel/pin configuration for the chain currently being initialized.
-// NOTE: file-scope static -> not reentrant, same caveat as rul6024.cpp's cfg.
-static Hub75Config cfg;
+static Hub75Config cfg; // not reentrant, same caveat as rul6024.cpp
 
-// -----------------------------------------------------------------------------
-// register_dma_buffer layout — one expanded "DMA word per CLK pulse" image
-// per configuration register (REG1..REG4 plus the debug register, REG5),
-// each `display_width` uint32_t entries long. Same scheme as rul6024.cpp's
-// register_dma_buffer, just with 5 slots instead of 2.
-// -----------------------------------------------------------------------------
-static constexpr uint32_t REGISTER_SLOT_CFG1 = 0;
-static constexpr uint32_t REGISTER_SLOT_CFG2 = 1;
-static constexpr uint32_t REGISTER_SLOT_CFG3 = 2;
-static constexpr uint32_t REGISTER_SLOT_CFG4 = 3;
-static constexpr uint32_t REGISTER_SLOT_DBG = 4;
+// Five DMA-word images, sent in this order for every register:
+//   0: 0x00AA, 1: 0x01AA, 2: the register word, 3: 0x0055, 4: 0x0155
+static constexpr uint32_t SLOT_WRAPPER_FOR[4] = {0, 1, 3, 4};
+static constexpr uint32_t SLOT_REGISTER = 2;
 static constexpr uint32_t REGISTER_SLOT_COUNT = 5;
 
 static std::vector<uint32_t> register_dma_buffer;
 
-// (Re)sizes register_dma_buffer for the given display_width. Must be called
-// before the first register_slot() use for that display_width —
-// icnd1065_setup() does this as its first step.
 static void ensure_register_dma_buffer_capacity(uint32_t display_width)
 {
     assert(display_width > 0);
-    assert(display_width % 16 == 0); // prepare_register_dma() assumes an integral number of 16-bit chips
+    assert(display_width % 16 == 0); // an integral number of 16-bit chips
     register_dma_buffer.assign(static_cast<size_t>(REGISTER_SLOT_COUNT) * display_width, 0);
 }
 
-// Returns a pointer to the start of `slot`'s region within register_dma_buffer.
-// Requires ensure_register_dma_buffer_capacity(display_width) to have already
-// been called for this display_width.
 static inline uint32_t *register_slot(uint32_t slot, uint32_t display_width)
 {
     assert(slot < REGISTER_SLOT_COUNT);
-    size_t offset = static_cast<size_t>(slot) * display_width;
-    assert(offset + display_width <= register_dma_buffer.size());
-    return &register_dma_buffer[offset];
+    return &register_dma_buffer[static_cast<size_t>(slot) * display_width];
 }
 
-// -----------------------------------------------------------------------------
-// prepare_register_dma()
-//
-// Expands one 16-bit register value into `display_width` 6-bit-per-lane DMA
-// words, MSB first, repeated once per daisy-chained chip — identical scheme
-// to rul6024.cpp's prepare_register_dma(). As with RUL6024, every chip in
-// the chain currently receives the identical register value; there's no
-// support yet for giving different chips different WR_CFG*/WR_DBG values.
-// -----------------------------------------------------------------------------
-static constexpr uint8_t ICND1065_DATA_HIGH = 0x3f;
-static constexpr uint8_t ICND1065_DATA_LOW = 0x00;
-
-// Expands six 16-bit lane values into `display_width` words (one per CLK pulse), MSB first,
-// repeated once per chained chip. Bit n of every word goes to data lane n (data_base_pin + n).
+// Six 16-bit lane values -> `display_width` words (one per CLK), MSB first, repeated per chip.
+// Bit n of every word goes to data lane n (data_base_pin + n).
 static void prepare_register_dma_lanes(const uint16_t lane_value[6], uint32_t *dst, uint32_t display_width)
 {
-    const uint32_t chips = display_width / 16; // one 16-bit register per chained chip
+    const uint32_t chips = display_width / 16;
     for (uint32_t chip = 0; chip < chips; ++chip)
         for (int bit = 15; bit >= 0; --bit)
         {
@@ -114,147 +62,56 @@ static void prepare_register_dma_lanes(const uint16_t lane_value[6], uint32_t *d
         }
 }
 
-// Same value on every lane (REG1, REG3, REG4, REG5)
 static void prepare_register_dma(uint16_t value, uint32_t *dst, uint32_t display_width)
 {
     const uint16_t lanes[6] = {value, value, value, value, value, value};
     prepare_register_dma_lanes(lanes, dst, display_width);
 }
 
-// -----------------------------------------------------------------------------
-// panel_gain (percent, 0..100) -> CFG2 current-gain bits
-//
-// Same CFG2 layout and same mapping as fm6363.cpp: CFG2 bit 9 (I_DIV4N) and
-// bits 8:1 (IGAIN) set the constant-current output:
-//   I_DIV4N = 1 (high gear):  Iout ~ IGAIN / 256
-//   I_DIV4N = 0 (low gear):   Iout ~ IGAIN / 1024
-//   IGAIN >= 64 is required.
-//
-// Both gears are put on ONE linear current scale I = IGAIN (low gear) or 4 * IGAIN
-// (high gear), so the gear switch is seamless:
-//   I =  64 ..  255   low gear   ->  12.5 % ..  49.8 % of the nominal current
-//   I = 256 .. 1020   high gear  ->  50.0 % .. 199.2 % of the nominal current
-// 100 % (I = 512, high gear with IGAIN = 128) is the current set by Rext.
-//
-// panel_gain is mapped linearly in current onto I_MIN .. I_MAX:
-//   panel_gain =   0 -> I_MIN: lowest current the chip allows (12.5 %) - NOT "off", use setIntensity(0) for that
-//   panel_gain = 100 -> I_MAX: 100 % nominal current. Raise I_MAX (up to 1020) only if the LEDs may be overdriven.
-//
-// NOTE: the CFG2 value used before panel_gain existed (0xFF9C, high gear, IGAIN = 206)
-// corresponds to I = 824, i.e. about 161 % on this scale. With I_MAX = 512 the panel is
-// therefore driven with less current than before at panel_gain = 100.
-// -----------------------------------------------------------------------------
-static constexpr uint32_t ICND1065_GAIN_I_MIN = 64;
-static constexpr uint32_t ICND1065_GAIN_I_MAX = 512;
-static_assert(ICND1065_GAIN_I_MIN >= 64 && ICND1065_GAIN_I_MAX <= 1020 && ICND1065_GAIN_I_MIN < ICND1065_GAIN_I_MAX,
-              "gain scale must stay inside IGAIN 64..255 of both current gears");
-
-static constexpr uint16_t ICND1065_CFG2_GAIN_MASK = 0x03FE; // I_DIV4N (bit 9) + IGAIN (bits 8:1)
-
-// Returns the bits to be OR-ed into CFG2 (already positioned in bits 9:1).
-static constexpr uint16_t icnd1065_gain_to_cfg2_bits(uint32_t percent)
+// Register word of table entry `idx` for each of the six lanes.
+static void build_register_lanes(uint32_t idx, uint32_t scan_depth, uint16_t lane_value[6])
 {
-    if (percent > 100u)
-        percent = 100u;
+    const uint16_t base = ICND1065_REG_VALUE[idx];
+    const uint8_t addr = static_cast<uint8_t>(base >> 8);
 
-    // common current scale, rounded to nearest
-    const uint32_t i = ICND1065_GAIN_I_MIN + (percent * (ICND1065_GAIN_I_MAX - ICND1065_GAIN_I_MIN) + 50u) / 100u;
-
-    uint32_t gear = 0u; // I_DIV4N
-    uint32_t igain = i;
-    if (i > 255u)
-    {
-        gear = 1u;
-        igain = (i + 2u) / 4u; // high gear: one IGAIN step is worth 4 units of I
-    }
-    if (igain > 255u)
-        igain = 255u;
-
-    return static_cast<uint16_t>((gear << 9) | (igain << 1));
-}
-
-static_assert(icnd1065_gain_to_cfg2_bits(0) == 0x0080, "0 %: low gear, IGAIN 64");
-static_assert(icnd1065_gain_to_cfg2_bits(100) == 0x0300, "100 %: high gear, IGAIN 128");
-static_assert(icnd1065_gain_to_cfg2_bits(250) == icnd1065_gain_to_cfg2_bits(100), "values above 100 are clamped");
-
-// -----------------------------------------------------------------------------
-// icnd1065_setup()
-//
-// Runs the configuration sequence for one ICND1065 chain — see the sequence
-// and open-questions notes at the top of this file.
-// -----------------------------------------------------------------------------
-static void icnd1065_setup(PIO pio, uint sm, uint offset)
-{
-    uint32_t display_width = cfg.panel.matrix_panel_width * cfg.panel.chain_cols * cfg.panel.chain_rows;
-
-    // Must happen before any register_slot() call below.
-    ensure_register_dma_buffer_capacity(display_width);
-
-    uint32_t *cfg1_buf = register_slot(REGISTER_SLOT_CFG1, display_width);
-    uint32_t *cfg2_buf = register_slot(REGISTER_SLOT_CFG2, display_width);
-    uint32_t *cfg3_buf = register_slot(REGISTER_SLOT_CFG3, display_width);
-    uint32_t *cfg4_buf = register_slot(REGISTER_SLOT_CFG4, display_width);
-    uint32_t *dbg_buf = register_slot(REGISTER_SLOT_DBG, display_width);
-
-    // not tested yet - set number of lines to half the physical rows of the panel
-    const uint16_t cfg1_value = (ICND1065_CFG1_VALUE & 0xE0FFu) | (((cfg.panel.matrix_panel_height >> 1) - 1) << 8);
-    prepare_register_dma(cfg1_value, cfg1_buf, display_width);
-
-    // REG2 carries the pre-charge / blanking level (b14..b10), which depends on the LED colour the
-    // lane drives, and the current gain (b9..b1), which comes from panel_gain and is the same for
-    // all colours. The gain bits of the base value are overwritten.
-    const uint16_t gain_bits = icnd1065_gain_to_cfg2_bits(cfg.panel.panel_gain);
-    uint16_t cfg2_lane[6];
     for (uint32_t n = 0; n < 6; ++n)
     {
-        const uint16_t base = ICND1065_CFG2_PER_COLOUR
-                                  ? static_cast<uint16_t>(ICND1065_CFG2_BY_COLOUR[icnd1065_lane_colour(n)] | ICND1065_CFG2_EXTRA)
-                                  : ICND1065_CFG2_VALUE;
-        cfg2_lane[n] = static_cast<uint16_t>((base & ~ICND1065_CFG2_GAIN_MASK) | gain_bits);
+        uint16_t v = base;
+        if (addr == ICND1065_REG_SCAN)
+            v = static_cast<uint16_t>((base & 0xFF00u) | (scan_depth - 1u));
+        else if (addr == ICND1065_REG_GAIN)
+            v = icnd1065_gain_reg(cfg.panel.panel_gain, ICND1065_GAIN_TRIM[icnd1065_lane_colour(n)]);
+        lane_value[n] = v;
     }
-    prepare_register_dma_lanes(cfg2_lane, cfg2_buf, display_width);
+}
 
-    prepare_register_dma(ICND1065_CFG3_VALUE, cfg3_buf, display_width);
-    prepare_register_dma(ICND1065_CFG4_VALUE, cfg4_buf, display_width);
-    prepare_register_dma(ICND1065_CFG5_VALUE, dbg_buf, display_width);
+static void icnd1065_setup(PIO pio, uint sm, uint offset, uint32_t scan_depth)
+{
+    assert(scan_depth >= 1 && scan_depth <= 64);
+
+    const uint32_t display_width = cfg.panel.matrix_panel_width * cfg.panel.chain_cols * cfg.panel.chain_rows;
+    ensure_register_dma_buffer_capacity(display_width);
+
+    // the four fixed wrapper words never change
+    for (uint32_t k = 0; k < 4; ++k)
+        prepare_register_dma(ICND1065_WRAPPER[k], register_slot(SLOT_WRAPPER_FOR[k], display_width), display_width);
 
     icnd1065_write_register_program_init(pio, sm, offset, cfg.pins.data_base_pin, cfg.pins.clk_pin);
 
-    // ---- 1. Pre-activate, enable outputs, vertical sync — all no-payload ----
-    // Pre-active command
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT);
+    for (uint32_t idx = ICND1065_REG_FIRST; idx < ICND1065_REG_CNT; ++idx)
+    {
+        uint16_t lane_value[6];
+        build_register_lanes(idx, scan_depth, lane_value);
+        // safe while the previous write is still draining: put_blocking copies the words into the FIFO
+        prepare_register_dma_lanes(lane_value, register_slot(SLOT_REGISTER, display_width), display_width);
 
-    // Enable all output channels
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_EN_OP);
+        icnd1065_write_control_command(pio, sm, ICND1065_CMD_VSYNC);
+        icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT1);
+        icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT2);
 
-    // Vertical sync. signal
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_VSYNC);
-
-    // ---- 2. Configuration registers 1..4, then the debug register (REG5) ----
-    // Pre-active command
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT);
-    // Write configuration register 1
-    icnd1065_write_register(pio, sm, display_width, ICND1065_CMD_WR_CFG1, cfg1_buf);
-
-    // Pre-active command
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT);
-    // Write configuration register 2
-    icnd1065_write_register(pio, sm, display_width, ICND1065_CMD_WR_CFG2, cfg2_buf);
-
-    // Pre-active command
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT);
-    // Write configuration register 3
-    icnd1065_write_register(pio, sm, display_width, ICND1065_CMD_WR_CFG3, cfg3_buf);
-
-    // Pre-active command
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT);
-    // Write configuration register 4
-    icnd1065_write_register(pio, sm, display_width, ICND1065_CMD_WR_CFG4, cfg4_buf);
-
-    // Pre-active command
-    icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT);
-    // Write debug register
-    icnd1065_write_register(pio, sm, display_width, ICND1065_CMD_WR_DBG, dbg_buf);
+        for (uint32_t slot = 0; slot < REGISTER_SLOT_COUNT; ++slot)
+            icnd1065_write_register(pio, sm, display_width, ICND1065_CMD_REG_LATCH, register_slot(slot, display_width));
+    }
 }
 
 static void icnd1065_wait_idle(PIO pio, uint sm, uint offset)
@@ -263,19 +120,11 @@ static void icnd1065_wait_idle(PIO pio, uint sm, uint offset)
         tight_loop_contents();
     while (pio_sm_get_pc(pio, sm) != offset)
         tight_loop_contents();
-    pio_sm_exec(pio, sm, pio_encode_set(pio_pins, 0b100));
+    // CLK = 0, LE = 0, ROW = 0 (ROW is the OE pin: idle low, no row pulse)
+    pio_sm_exec(pio, sm, pio_encode_set(pio_pins, 0b000));
 }
 
-// -----------------------------------------------------------------------------
-// icnd1065_initialize()
-//
-// Entry point: claims a PIO state machine covering every GPIO this chain's
-// control-command sequence touches (6 data lanes + CLK/LE/PWCLK), runs
-// icnd1065_setup(), then releases the program and state machine so the
-// normal HUB75 row/bitplane PIO programs can use that PIO block. Structured
-// identically to rul6024_initialize().
-// -----------------------------------------------------------------------------
-void icnd1065_initialize(Hub75Config Cfg)
+void icnd1065_initialize(Hub75Config Cfg, uint32_t scan_depth)
 {
     cfg = Cfg;
 
@@ -283,43 +132,30 @@ void icnd1065_initialize(Hub75Config Cfg)
     PIO pio;
     uint offset;
 
-    // Every GPIO this chain's PIO program will touch, so pio_claim_free_...
-    // below can compute the minimal contiguous GPIO window to request.
     size_t gpio_pins[] = {
         cfg.pins.data_base_pin,
-        cfg.pins.data_base_pin + 5, // last of the 6 RGB data lanes
-        cfg.pins.clk_pin,           // CLK
-        cfg.pins.strobe_pin,        // LE / LAT
-        cfg.pins.oen_pin};          // PWCLK / OEN
+        cfg.pins.data_base_pin + 5,
+        cfg.pins.clk_pin,
+        cfg.pins.strobe_pin,
+        cfg.pins.oen_pin};
     size_t n = sizeof(gpio_pins) / sizeof(gpio_pins[0]);
 
     size_t min_gpio = *std::min_element(gpio_pins, gpio_pins + n);
     size_t max_gpio = *std::max_element(gpio_pins, gpio_pins + n);
 
-    // Same RP2350B / PIO2 rationale as rul6024_initialize(): force_pio2=true
-    // ensures we land on a PIO block that can actually reach GPIO 30-47.
     if (!pio_claim_free_sm_and_add_program_for_gpio_range(
             &icnd1065_write_register_program,
-            &pio,
-            &sm,
-            &offset,
-            min_gpio,
-            static_cast<uint>(max_gpio - min_gpio + 1),
-            true))
+            &pio, &sm, &offset,
+            min_gpio, static_cast<uint>(max_gpio - min_gpio + 1), true))
     {
         panic("Failed to claim PIO SM for icnd1065_write_register_program\n");
         return;
     }
 
-    // setup initialisation sequence and emit it to panel
-    icnd1065_setup(pio, sm, offset);
-
+    icnd1065_setup(pio, sm, offset, scan_depth);
     icnd1065_wait_idle(pio, sm, offset);
 
-    // disable state machine
     pio_sm_set_enabled(pio, sm, false);
-
-    // remove icnd1065_write_register_program and unclaim state machine
     pio_remove_program(pio, &icnd1065_write_register_program, offset);
     pio_sm_unclaim(pio, sm);
 }

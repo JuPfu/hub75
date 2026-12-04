@@ -72,7 +72,7 @@ void Hub75Driver<Cfg>::create()
     }
     else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
     {
-        icnd1065_initialize(Cfg);
+        icnd1065_initialize(Cfg, SCAN_DEPTH);
 
         build_row_address_buffer();
         row_address_ptr_ = storage_.row_address_buffer_;
@@ -313,7 +313,7 @@ void Hub75Driver<Cfg>::build_row_address_buffer()
 
     buf[idx++] = SCAN_DEPTH - 1; // header -> x (rows - 1), any row count
 
-    constexpr uint32_t gclk = Cfg.panel.panel_chip == Hub75PanelChip::FM6363 ? FM6363_GCLK_RISES - 1 /* 11 bits max (2047) */ : ICND1065_GCLK_RISES - 1;
+    constexpr uint32_t gclk = Cfg.panel.panel_chip == Hub75PanelChip::FM6363 ? FM6363_GCLK_RISES - 1 /* 11 bits max (2047) */ : ICND1065_ROW_SLOT_CYCLES - 12 - ADDR_DELAY_A - ADDR_DELAY_B;
     for (uint32_t row = 0; row < SCAN_DEPTH; ++row)
         buf[idx++] = static_cast<uint16_t>((gclk << 5) | (row & 0x1F));
 }
@@ -1015,7 +1015,7 @@ void Hub75Driver<Cfg>::setup_dma_transfers()
 
         uint32_t sys_clk_hz = clock_get_hz(clk_sys);
 
-        // ICND2153, ICND1065 or FM6363 row can run between 20 MHz and 35 MHz
+        // ICND2153 or FM6363 row can run between 20 MHz and 35 MHz
         float sm_clockdiv = pwm_clkdiv_(sys_clk_hz);
         pio_sm_set_clkdiv(pio_config_.row_pio, pio_config_.sm_row, sm_clockdiv);
         if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153)
