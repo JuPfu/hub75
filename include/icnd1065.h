@@ -53,7 +53,9 @@ static constexpr bool ICND1065_CFG2_PER_COLOUR = true;
 
 static constexpr uint8_t ICND1065_LANE_OF[6] = {0, 1, 2, 3, 4, 5};
 
-static constexpr uint32_t ICND1065_GCLK_RISES = 138;
+static constexpr uint32_t ICND1065_GCLK_RISES = 128;
+
+inline constexpr uint32_t ICND1065_DCLK_HZ = 5'000'000; // datasheet: <= 25 MHz, >= 40 ns per phase
 
 constexpr bool icnd1065_lane_map_valid()
 {

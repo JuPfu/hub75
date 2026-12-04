@@ -105,13 +105,18 @@ float Hub75Driver<Cfg>::pwm_clkdiv_(uint32_t sys_hz)
 
         return clkdiv;
     }
-    else
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
     {
         constexpr float m = 1.25f / 100.0f;
         constexpr float n = 8.25f;
         const float clkdiv = (sys_hz / 1e6f) * m + n;
 
         return clkdiv;
+    }
+    else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+    {
+        // icnd1065_dclk: 2 PIO cycles per DCLK period; integer divider -> jitter-free DCLK
+        return std::max(1.0f, ceilf(static_cast<float>(sys_hz) / (2.0f * ICND1065_DCLK_HZ)));
     }
 }
 
@@ -905,8 +910,8 @@ void Hub75Driver<Cfg>::configure_pio()
     else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
     {
         icnd1065_dclk_program_init(pio_config_.dclk_pio, pio_config_.sm_dclk, pio_config_.dclk_prog_offs, Cfg.pins.clk_pin);
+        icnd1065_pixel_stream_program_init(pio_config_.data_pio, pio_config_.sm_data, pio_config_.data_prog_offs, Cfg.pins.data_base_pin, Cfg.pins.clk_pin, Cfg.pins.strobe_pin);
         icnd1065_row_program_init(pio_config_.row_pio, pio_config_.sm_row, pio_config_.row_prog_offs, Cfg.pins.rowsel_base_pin, Cfg.pins.rowsel_n_pins, Cfg.pins.oen_pin);
-        icnd1065_pixel_stream_program_init(pio_config_.data_pio, pio_config_.sm_data, pio_config_.data_prog_offs, Cfg.pins.data_base_pin, Cfg.pins.clk_pin);
     }
 }
 
@@ -1013,7 +1018,7 @@ void Hub75Driver<Cfg>::setup_dma_transfers()
         // ICND2153, ICND1065 or FM6363 row can run between 20 MHz and 35 MHz
         float sm_clockdiv = pwm_clkdiv_(sys_clk_hz);
         pio_sm_set_clkdiv(pio_config_.row_pio, pio_config_.sm_row, sm_clockdiv);
-        if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153 || Cfg.panel.panel_chip == Hub75PanelChip::ICND1065)
+        if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::ICND2153)
         {
             pio_sm_set_clkdiv(pio_config_.data_pio, pio_config_.sm_data, sm_clockdiv);
         }

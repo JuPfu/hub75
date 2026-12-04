@@ -149,44 +149,36 @@ static inline void icnd1065_row_start(PIO pio, uint sm, uint32_t num_scan_rows)
 ; next 32-bit word when the output shift register becomes empty.
 
 .program icnd1065_pixel_stream
-
-.side_set 2
+.side_set 1                       ; LE only
 
 .wrap_target
-    ; Frame fully shifted out: raise IRQ 2 and stall until the row SM acknowledgest at a scan boundary (irq clear 2)
-    irq wait 2                  side 0b00
+    irq wait 2            side 0   ; frame fully shifted out; stall until the row SM acknowledges
 
-    set x, 2                    side 0b00
+    out x, 16             side 0
+    out isr, 16           side 0
+
+    set y, 2              side 0   ;
+    wait 1 pin 0          side 0
+    wait 0 pin 0          side 0
 vsync_loop:
-    nop                         side 0b10  ; LE=1, DCLK=0
-    jmp x--, vsync_loop         side 0b11  ; LE=1, DCLK=1
-
-    ; Tell the row SM that the VSYNC sequence has completed.
-    irq nowait 3                side 0b00
-
-    ; Read the two 16-bit counters from the first DMA word.
-    ; OUT shifts the lower 16 bits into X, then the upper 16 bits into ISR.
-    ; These values are pre-decremented loop counts, not literal counts.
-    out x, 16                   side 0b00  ; X   = transactions per frame - 2
-    out isr, 16                 side 0b00  ; ISR = pixel-loop iterations - 1
+    wait 1 pin 0          side 1  ; counted rising edge
+    wait 0 pin 0          side 1
+    jmp y--, vsync_loop   side 1
+    irq nowait 3          side 0
 
 transactions:
-    ; Reload the pixel-loop counter for each transaction.
-    mov y, isr                  side 0b00
-
+    mov y, isr            side 0
 normal_pulse:
-    ; Output six RGB data bits, then generate a DCLK rising edge.
-    out pins, 6                 side 0b00  ; RGB data valid; DCLK low
-    out null, 2                 side 0b01  ; Consume clock bits; DCLK high
-    jmp y--, normal_pulse       side 0b00  ; Repeat while Y was nonzero
-
-    ; Output the final six RGB data bits for this transaction.
-    ; Raise LE/LAT while generating the final clock pulse to latch the data.
-    out pins, 6                 side 0b10  ; Final RGB data; LE high, DCLK low
-    out null, 2                 side 0b11  ; LE high, DCLK high
-
-    ; Repeat for the remaining transactions in the frame.
-    jmp x--, transactions       side 0b00
+    wait 0 pin 0          side 0
+    out pins, 6           side 0  ; data changes only while DCLK is low
+    out null, 2           side 0
+    wait 1 pin 0          side 0  ; chip samples on this rising edge
+    jmp y--, normal_pulse side 0
+    wait 0 pin 0          side 0
+    out pins, 6           side 1
+    out null, 2           side 1
+    wait 1 pin 0          side 1  ; rising edge with LE high, then hold LE ~3 cycles
+    jmp x--, transactions side 0
 .wrap
 
 % c-sdk {
@@ -195,31 +187,28 @@ static inline void icnd1065_pixel_stream_program_init(
     uint sm,
     uint offset,
     uint rgb_base_pin,
-    uint dclk_pin // Two consecutive side-set pins: DCLK, then LE/LAT
+    uint clk_pin,
+    uint le_pin
 )
 {
-    // Configure the state machine from a known disabled state.
-    pio_sm_set_enabled(pio, sm, false);
-    pio_sm_clear_fifos(pio, sm);
-
     // Configure the six consecutive RGB data pins as outputs.
     pio_sm_set_consecutive_pindirs(pio, sm, rgb_base_pin, 6, true);
 
-    // Configure the two consecutive side-set pins as outputs.
-    pio_sm_set_consecutive_pindirs(pio, sm, dclk_pin, 2, true);
+    // Configure the le (latch/strobe) pin as output.
+    pio_sm_set_consecutive_pindirs(pio, sm, le_pin, 1, true);
 
     // Connect the GPIOs to the PIO block.
     for (uint i = 0; i < 6; i++)
     {
         pio_gpio_init(pio, rgb_base_pin + i);
     }
-    pio_gpio_init(pio, dclk_pin);     // DCLK
-    pio_gpio_init(pio, dclk_pin + 1); // LE / LAT
+    pio_gpio_init(pio, le_pin); // LE / LAT
 
     // Configure the RGB output bus and the two side-set pins.
     pio_sm_config c = icnd1065_pixel_stream_program_get_default_config(offset);
+    sm_config_set_in_pins(&c, clk_pin);
     sm_config_set_out_pins(&c, rgb_base_pin, 6);
-    sm_config_set_sideset_pins(&c, dclk_pin);
+    sm_config_set_sideset_pins(&c, le_pin);
 
     // Shift output data right and automatically pull another 32-bit word
     // from the TX FIFO whenever the output shift register is exhausted.
