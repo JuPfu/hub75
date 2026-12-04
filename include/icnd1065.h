@@ -24,7 +24,7 @@ static constexpr uint16_t ICND1065_WRAPPER[4] = {0x00AA, 0x01AA, 0x0055, 0x0155}
 
 // ---- Register map: high byte = register address, low byte = value -----------
 static constexpr uint32_t ICND1065_REG_CNT = 38;
-static constexpr uint32_t ICND1065_REG_FIRST = 2; // entries 0 and 1 are the unlock words above
+static constexpr uint32_t ICND1065_REG_FIRST = 0;
 static constexpr uint8_t ICND1065_REG_SCAN = 0x02; // low byte: scan depth - 1 (set at runtime)
 static constexpr uint8_t ICND1065_REG_GAIN = 0x1C; // low 5 bits: gain 0..31 over base 0x60 (set at runtime)
 

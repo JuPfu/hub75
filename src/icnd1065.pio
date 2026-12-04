@@ -250,15 +250,7 @@ static inline void icnd1065_dclk_start(PIO pio, uint sm, uint clk_pin) {
 ; PROGRAM: icnd1065_write_register
 ; =============================================================================
 ; One-time control-command / configuration-register writer for a chain of
-; ICND1065 driver ICs. Runs BEFORE normal row/bitplane scanning starts: it
-; borrows the PIO/GPIO resources long enough to shift PRE_ACT / EN_OP / VSYNC
-; and the WR_CFG1..WR_CFG4 / WR_DBG register values into every daisy-chained
-; chip, then hands the PIO block back so icnd1065_row / icnd1065_bitplane_stream
-; can drive the panel normally. Directly modelled on rul6024_write_register
-; - the wire protocol is identical: a command is decoded purely by how
-; many trailing DCLK rising edges occur while LE (LAT) is held high, per the
-; "Control Command" table in icnd1065_control_command.png. See icnd1065.h for
-; the command-signature constants and icnd1065.cpp for the C++ driver.
+; ICND1065 driver ICs. Runs BEFORE normal row/bitplane scanning starts.
 ;
 ; set pin group (clock_base_pin, 3 pins) - SAME ordering as
 ; icnd1065_bitplane_stream_program_init() above, so both programs can be
@@ -288,13 +280,8 @@ static inline void icnd1065_dclk_start(PIO pio, uint sm, uint clk_pin) {
 ;     `cmd_signature` pulses in with LE HIGH. Together with Phase 2 this
 ;     clocks in exactly `display_width` bits total, and the trailing run of
 ;     `cmd_signature` LE-high pulses is what the chip decodes as the command
-;     once CLK stops toggling (1 = DATA_LATCH, 2 = WR_DBG, 3 = VSYNC,
-;     4 = WR_CFG1, 6 = WR_CFG2, 8 = WR_CFG3, 10 = WR_CFG4, 12 = EN_OP,
-;     13 = DIS_OP, 14 = PRE_ACT - see icnd1065.h).
+;     once CLK stops toggling.
 ;
-; Timing: sm_config_set_clkdiv(&c, 10.0f) below matches rul6024_write_register's
-; divider. If you ever change sys_clk or clkdiv, recompute the resulting CLK
-; high/low time and re-check it against the icnd1065's timing spec.
 .program icnd1065_write_register
 .wrap_target
     ; ---- Phase 1: latch in the data/command split point for this write ----
@@ -396,13 +383,6 @@ le_data_loop:
     // once CLK stops toggling, so what gets shifted through beforehand
     // doesn't matter (mirrors rul6024_data_latch() / rul6024_reset_oen() in
     // hub75.pio, which use the same idiom for RUL6024's no-payload commands).
-    //
-    // icnd1065_write_register()'s "jmp x--" loop can't do a genuine
-    // zero-iteration pass (x = 0 still runs the loop body once before the
-    // exit test), so the shortest legal transaction is 1 LE-low dummy pulse
-    // followed by the `cmd_signature` LE-high pulses -> display_width =
-    // cmd_signature + 1. The dummy data is all zero since the DATA pins are
-    // don't-care for these commands.
     
     #define ICND1065_CMD_PAD 8   // LE-low clocks in front of every command (as on the ESP32)
 
