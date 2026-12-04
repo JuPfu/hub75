@@ -173,7 +173,7 @@ void Hub75Driver<Cfg>::start()
             dma_channel_set_read_addr(row_chan_, storage_.row_address_buffer_, true);
 
             icnd1065_dclk_start(pio_config_.dclk_pio, pio_config_.sm_dclk, Cfg.pins.clk_pin);
-            icnd1065_row_start(pio_config_.row_pio, pio_config_.sm_row);
+            icnd1065_row_start(pio_config_.row_pio, pio_config_.sm_row, SCAN_DEPTH);
         }
     }
     else if constexpr (Cfg.panel.panel_class == PanelClass::HUB75)
