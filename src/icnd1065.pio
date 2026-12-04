@@ -1,30 +1,20 @@
 .pio_version 1
 
 ; ==============================================================================
-; PROGRAM 1: ROW & GCLK (PWM CLOCK) CONTROLLER
-;
-; Responsibilities:
-;   - Generate GCLK pulses for the ICND1065 panel.
-;   - Advance the row-selection signals between GCLK bursts.
-;   - Refresh continuously while no frame-start token is pending.
-;   - Synchronise with the pixel-stream state machine at frame boundaries.
-;
-; Register usage:
-;   ISR = GCLK pulse count per burst, minus one.
-;   OSR = Number of scan rows per refresh, minus one.
-;   X   = Working row counter, copied from OSR.
-;   Y   = Temporary status result or GCLK pulse counter.
-;
-; Protocol:
-;   TX FIFO empty    -> continue refreshing.
-;   TX FIFO nonempty -> consume frame-start token and synchronise with the pixel-stream state machine.
+; ROW program: drives the ICND1065 ROW pin (= HUB75 OE pin) and the row address pins.
+; Per row: address, delay, 4-DCLK ROW pulse, wait until the 128-DCLK slot is over.
+; Needs the same clkdiv as icnd1065_dclk (2 PIO cycles per DCLK).
+; Stream (16-bit words): header = row pulses per scan - 1, then per row bits 4..0 = address,
+; bits 15..5 = slot_cycles - 12 - A - B.
+; STATUS = IRQ flag 2 set: the pixel SM finished a frame and waits -> between two scans release
+; it (VSYNC) and wait for IRQ 3.
 ; ==============================================================================
 
+.program icnd1065_row
 
 .define PUBLIC ADDR_DELAY_A 15    ; extra cycles after the address change (0..15)
 .define PUBLIC ADDR_DELAY_B 15    ; second delay stage (0..15)
 
-.program icnd1065_row
 .side_set 1                       ; side-set pin = HUB75 OE pin = ROW input, active high
 
 .wrap_target
@@ -121,28 +111,9 @@ static inline void icnd1065_row_start(PIO pio, uint sm, uint32_t num_scan_rows)
 %}
 
 ; ==============================================================================
-; PROGRAM 2: PIXEL DATA & COMMAND STREAMER
-;
-; Drives the panel's six parallel RGB data lines and generates DCLK and LE/LAT.
-;
-; OUT pins:
-;   Six consecutive pins: R0, G0, B0, R1, G1, B1
-;
-; Side-set pins:
-;   Bit 0: DCLK (data clock)
-;   Bit 1: LE / LAT (latch enable)
-;
-; Synchronization with icnd1065_row:
-;   IRQ 2: Row SM signals that the pixel stream may start.
-;   IRQ 3: Pixel SM acknowledges completion of the VSYNC sequence.
-;
-; DMA stream header (two 16-bit fields in the first 32-bit word):
-;   Bits  0..15: Number of transactions per frame minus one (X)
-;   Bits 16..31: Number of pixel-loop iterations per transaction minus one (ISR)
-;
-; The OUT shift register is configured for right shifting with 32-bit autopull.
-; Each OUT instruction consumes bits from the DMA stream; autopull fetches the
-; next 32-bit word when the output shift register becomes empty.
+; PIXEL program: DCLK comes from icnd1065_dclk (free running). This SM follows DCLK via
+; "wait pin", drives the data pins and LE only (side-set = LE).
+; ==============================================================================
 
 .program icnd1065_pixel_stream
 .side_set 1                       ; LE only
@@ -343,7 +314,7 @@ le_data_loop:
         sm_config_set_out_shift(&c, true, false, 32); // shift_right=true, autopull off (all pulls explicit)
 
         // Divides the PIO clock relative to sys_clk
-        sm_config_set_clkdiv(&c, 10.0f);
+        sm_config_set_clkdiv(&c, ceilf((float)clock_get_hz(clk_sys) / (16.0f * 5000000.0f)));
         sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
 
         pio_sm_init(pio, sm, offset, &c);

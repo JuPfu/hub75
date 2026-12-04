@@ -118,6 +118,10 @@ float Hub75Driver<Cfg>::pwm_clkdiv_(uint32_t sys_hz)
         // icnd1065_dclk: 2 PIO cycles per DCLK period; integer divider -> jitter-free DCLK
         return std::max(1.0f, ceilf(static_cast<float>(sys_hz) / (2.0f * ICND1065_DCLK_HZ)));
     }
+    else
+    {
+        return 1.0f;
+    }
 }
 
 template <Hub75Config Cfg>
@@ -313,7 +317,7 @@ void Hub75Driver<Cfg>::build_row_address_buffer()
 
     buf[idx++] = SCAN_DEPTH - 1; // header -> x (rows - 1), any row count
 
-    constexpr uint32_t gclk = Cfg.panel.panel_chip == Hub75PanelChip::FM6363 ? FM6363_GCLK_RISES - 1 /* 11 bits max (2047) */ : ICND1065_ROW_SLOT_CYCLES - 12 - ADDR_DELAY_A - ADDR_DELAY_B;
+    constexpr uint32_t gclk = Cfg.panel.panel_chip == Hub75PanelChip::FM6363 ? FM6363_GCLK_RISES - 1 /* 11 bits max (2047) */ : ICND1065_ROW_SLOT_CYCLES - 12 - icnd1065_row_ADDR_DELAY_A - icnd1065_row_ADDR_DELAY_B;
     for (uint32_t row = 0; row < SCAN_DEPTH; ++row)
         buf[idx++] = static_cast<uint16_t>((gclk << 5) | (row & 0x1F));
 }
