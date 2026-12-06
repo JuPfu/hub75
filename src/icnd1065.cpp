@@ -85,6 +85,34 @@ static void build_register_lanes(uint32_t idx, uint32_t scan_depth, uint16_t lan
     }
 }
 
+static void icnd1065_wait_idle(PIO pio, uint sm, uint offset)
+{
+    while (!pio_sm_is_tx_fifo_empty(pio, sm))
+        tight_loop_contents();
+    while (pio_sm_get_pc(pio, sm) != offset)
+        tight_loop_contents();
+    // CLK = 0, LE = 0, ROW = 0 (ROW is the OE pin: idle low, no row pulse)
+    pio_sm_exec(pio, sm, pio_encode_set(pio_pins, 0b000));
+}
+
+// ROW pulse that restarts the scan after VSYNC/PRE_ACT (DMD_STM32 init_mux()):
+// `lead` idle clocks
+// `row_clocks` clocks with ROW high
+// `tail` idle clocks
+// The write_register program is stalled in "pull", so the pins can be driven via exec.
+static void icnd1065_row_restart(PIO pio, uint sm, uint32_t lead, uint32_t row_clocks, uint32_t tail)
+{
+    const uint32_t total = lead + row_clocks + tail;
+    for (uint32_t i = 0; i < total; ++i)
+    {
+        const uint32_t row = (i >= lead && i < lead + row_clocks) ? 0b100u : 0u;    // bit 2 = ROW (OE pin)
+        pio_sm_exec_wait_blocking(pio, sm, pio_encode_set(pio_pins, row | 0b001u)); // CLK high
+        busy_wait_us_32(1);
+        pio_sm_exec_wait_blocking(pio, sm, pio_encode_set(pio_pins, row)); // CLK low
+        busy_wait_us_32(1);
+    }
+}
+
 static void icnd1065_setup(PIO pio, uint sm, uint offset, uint32_t scan_depth)
 {
     assert(scan_depth >= 1 && scan_depth <= 64);
@@ -109,19 +137,12 @@ static void icnd1065_setup(PIO pio, uint sm, uint offset, uint32_t scan_depth)
         icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT1);
         icnd1065_write_control_command(pio, sm, ICND1065_CMD_PRE_ACT2);
 
+        icnd1065_wait_idle(pio, sm, offset);      // FIFO drained, SM stalled in pull
+        icnd1065_row_restart(pio, sm, 8, 12, 88); // 8 pad clocks, ROW 12, 88 idle (as DMD_STM32)
+
         for (uint32_t slot = 0; slot < REGISTER_SLOT_COUNT; ++slot)
             icnd1065_write_register(pio, sm, display_width, ICND1065_CMD_REG_LATCH, register_slot(slot, display_width));
     }
-}
-
-static void icnd1065_wait_idle(PIO pio, uint sm, uint offset)
-{
-    while (!pio_sm_is_tx_fifo_empty(pio, sm))
-        tight_loop_contents();
-    while (pio_sm_get_pc(pio, sm) != offset)
-        tight_loop_contents();
-    // CLK = 0, LE = 0, ROW = 0 (ROW is the OE pin: idle low, no row pulse)
-    pio_sm_exec(pio, sm, pio_encode_set(pio_pins, 0b000));
 }
 
 void icnd1065_initialize(Hub75Config Cfg, uint32_t scan_depth)
