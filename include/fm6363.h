@@ -84,4 +84,4 @@ constexpr uint32_t fm6363_lane_colour(uint32_t lane)
 // only one FM6363 chain can be initialized "in flight" at a time.
 // Safe to call once per chain, sequentially, at start-up.
 // -----------------------------------------------------------------------------
-void fm6363_initialize(Hub75Config Cfg);
+void fm6363_initialize(Hub75Config Cfg, uint32_t scan_depth);

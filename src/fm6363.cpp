@@ -177,7 +177,7 @@ static_assert(fm6363_gain_to_cfg2_bits(250) == fm6363_gain_to_cfg2_bits(100), "v
 // Runs the configuration sequence for one fm6363 chain — see the sequence
 // and open-questions notes at the top of this file.
 // -----------------------------------------------------------------------------
-static void fm6363_setup(PIO pio, uint sm, uint offset)
+static void fm6363_setup(PIO pio, uint sm, uint offset, uint32_t scan_depth)
 {
     uint32_t display_width = cfg.panel.matrix_panel_width * cfg.panel.chain_cols * cfg.panel.chain_rows;
 
@@ -190,7 +190,7 @@ static void fm6363_setup(PIO pio, uint sm, uint offset)
     uint32_t *cfg4_buf = register_slot(REGISTER_SLOT_CFG4, display_width);
     uint32_t *dbg_buf = register_slot(REGISTER_SLOT_DBG, display_width);
 
-    const uint16_t cfg1_value = (FM6363_CFG1_VALUE & 0xC0FF) | (((cfg.panel.matrix_panel_height >> 1) - 1) << 8); // set number of scan lines
+    const uint16_t cfg1_value = (FM6363_CFG1_VALUE & 0xC0FF) | ((scan_depth - 1) << 8); // set number of scan lines
     prepare_register_dma(cfg1_value, cfg1_buf, display_width);
 
     // The blanking level ADJ (b14..b10) depends on the LED colour the lane drives,
@@ -266,7 +266,7 @@ static void fm6363_wait_idle(PIO pio, uint sm, uint offset)
 // normal HUB75 row/bitplane PIO programs can use that PIO block. Structured
 // identically to rul6024_initialize().
 // -----------------------------------------------------------------------------
-void fm6363_initialize(Hub75Config Cfg)
+void fm6363_initialize(Hub75Config Cfg, uint32_t scan_depth)
 {
     cfg = Cfg;
 
@@ -303,7 +303,7 @@ void fm6363_initialize(Hub75Config Cfg)
     }
 
     // setup initialisation sequence and emit it to panel
-    fm6363_setup(pio, sm, offset);
+    fm6363_setup(pio, sm, offset, scan_depth);
 
     fm6363_wait_idle(pio, sm, offset);
 

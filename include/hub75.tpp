@@ -63,7 +63,7 @@ void Hub75Driver<Cfg>::create()
         icnd2153_initialize(Cfg);
     else if constexpr (Cfg.panel.panel_chip == Hub75PanelChip::FM6363)
     {
-        fm6363_initialize(Cfg);
+        fm6363_initialize(Cfg, Hub75Driver::SCAN_DEPTH);
 
         build_row_address_buffer();
         row_address_ptr_ = storage_.row_address_buffer_;
